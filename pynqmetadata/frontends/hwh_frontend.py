@@ -478,7 +478,10 @@ class HwhFrontend(Module):
         for i in self._root.iter("MEMRANGE"):
             if i.get("MEMTYPE") == "REGISTER" or i.get("MEMTYPE") == "MEMORY":
 
-                if isinstance(self, Module) and (i.get("INSTANCE") in self.ports):
+                name = i.get("INSTANCE")
+                if isinstance(self, Module) and name in self.ports and (
+                    isinstance(self.ports[name], SubordinatePort) or name not in self.blocks
+                ):
                     ports = [self.ports[i.get("INSTANCE")]]
                 else:
                     core = self.blocks[i.get("INSTANCE")]
