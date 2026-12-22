@@ -1,0 +1,245 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Release pull request from pynq-next to main
+        type: number
+        required: true
+      head_sha:
+        description: Reviewed commit SHA of the pull request head
+        type: string
+        required: true
+      tag:
+        description: Release tag (vMAJOR.MINOR.PATCH)
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: package-release
+  cancel-in-progress: false
+
+env:
+  PACKAGE: pynqmetadata
+  TAG: ${{ inputs.tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    if: github.repository == 'Xilinx/PYNQ-Metadata' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      commit: ${{ steps.prepare.outputs.commit }}
+      draft_id: ${{ steps.prepare.outputs.draft_id }}
+    steps:
+      - name: Merge the reviewed release PR and prepare a draft
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pull_request }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          if [[ ! "$PR" =~ ^[1-9][0-9]*$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ||
+                ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Enter a PR number, a full lowercase commit SHA, and a vMAJOR.MINOR.PATCH tag.' >&2
+            exit 1
+          fi
+
+          pr=$(gh api "repos/$GH_REPO/pulls/$PR")
+          if ! jq -e --arg repo "$GH_REPO" --arg sha "$HEAD_SHA" '
+            .head.repo.full_name == $repo and .base.repo.full_name == $repo and
+            .head.ref == "pynq-next" and .base.ref == "main" and .head.sha == $sha
+          ' <<< "$pr" >/dev/null; then
+            echo 'The PR must match the reviewed pynq-next commit and target main in this repository.' >&2
+            exit 1
+          fi
+
+          version=$(gh api "repos/$GH_REPO/contents/$PACKAGE/version.txt?ref=$HEAD_SHA" \
+            --jq .content | base64 --decode)
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "Tag $TAG does not match package version $version." >&2
+            exit 1
+          fi
+
+          tags=$(git ls-remote --tags --sort=refname "${GITHUB_SERVER_URL}/$GH_REPO.git" \
+            "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          release=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\")")
+
+          if [[ $(jq -r .merged <<< "$pr") != true ]]; then
+            pypi_status=$(curl --silent --show-error --retry 3 --output /dev/null \
+              --write-out '%{http_code}' "https://pypi.org/pypi/$PACKAGE/$version/json")
+            if [[ -n "$tags" || -n "$release" || "$pypi_status" != 404 ]]; then
+              echo "Release $TAG already exists or its availability on PyPI could not be confirmed." >&2
+              exit 1
+            fi
+
+            gh pr merge "$PR" --merge --match-head-commit "$HEAD_SHA" \
+              --subject "Merge pynq-next for $TAG"
+            pr=$(gh api "repos/$GH_REPO/pulls/$PR")
+          fi
+
+          commit=$(jq -er 'select(.merged) | .merge_commit_sha' <<< "$pr") || {
+            echo 'Wait for the PR to merge before rerunning the release.' >&2
+            exit 1
+          }
+          parents=$(gh api "repos/$GH_REPO/commits/$commit" --jq '[.parents[].sha]')
+          if ! jq -e --arg sha "$HEAD_SHA" 'length == 2 and .[1] == $sha' <<< "$parents" >/dev/null; then
+            echo 'The release commit must be a merge commit with the reviewed head as its second parent.' >&2
+            exit 1
+          fi
+
+          if [[ -n "$tags" ]]; then
+            tagged_commit=$(awk 'END {print $1}' <<< "$tags")
+            if [[ "$tagged_commit" != "$commit" ]]; then
+              echo "Tag $TAG already points to $tagged_commit." >&2
+              exit 1
+            fi
+          elif [[ -n "$release" ]]; then
+            echo "The existing release for $TAG has no tag to verify." >&2
+            exit 1
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" -f sha="$commit" --silent
+          fi
+
+          if [[ -n "$release" && $(jq -r .draft <<< "$release") == false ]]; then
+            echo "Release already published at $(jq -r .html_url <<< "$release")."
+            exit 0
+          fi
+
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" --verify-tag --draft --generate-notes
+            release=$(gh api --paginate "repos/$GH_REPO/releases" \
+              --jq ".[] | select(.tag_name == \"$TAG\" and .draft)")
+          fi
+
+          draft_id=$(jq -ers 'select(length == 1 and .[0].draft) | .[0].id' <<< "$release")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "draft_id=$draft_id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.draft_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and check the source distribution
+        shell: bash
+        run: |
+          python -m pip install build twine
+          python -m build --sdist
+          python -m twine check --strict dist/*
+          python - <<'PY'
+          import os
+          import tarfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          package = os.environ["PACKAGE"]
+          version = os.environ["TAG"][1:]
+          archive = f"{package}-{version}"
+          files = list(Path("dist").iterdir())
+          if len(files) != 1 or files[0].name != f"{archive}.tar.gz":
+              raise SystemExit(f"Expected exactly one sdist named {archive}.tar.gz.")
+          with tarfile.open(files[0]) as sdist:
+              with sdist.extractfile(f"{archive}/PKG-INFO") as metadata_file:
+                  metadata = BytesParser().parse(metadata_file)
+          if (metadata["Name"], metadata["Version"]) != (package, version):
+              raise SystemExit("The sdist name or version does not match the release.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - name: Check for a completed upload
+        id: existing
+        shell: bash
+        run: |
+          filename="$PACKAGE-${TAG#v}.tar.gz"
+          status=$(curl --silent --show-error --retry 3 --output pypi.json \
+            --write-out '%{http_code}' "https://pypi.org/pypi/$PACKAGE/${TAG#v}/json")
+          case "$status" in
+            404) ;;
+            200)
+              digest=$(sha256sum "dist/$filename" | cut -d' ' -f1)
+              if ! jq -e --arg name "$filename" --arg hash "$digest" \
+                '.urls | any(.filename == $name and .digests.sha256 == $hash)' pypi.json >/dev/null; then
+                echo 'This version already exists on PyPI with different files.' >&2
+                exit 1
+              fi
+              echo 'uploaded=true' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Could not check PyPI for $TAG (HTTP $status)." >&2
+              exit 1
+              ;;
+          esac
+      - name: Publish the source distribution to PyPI
+        if: steps.existing.outputs.uploaded != 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish:
+    needs: [prepare, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+        run: |
+          tags=$(git ls-remote --tags --sort=refname "${GITHUB_SERVER_URL}/$GH_REPO.git" \
+            "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          if [[ $(awk 'END {print $1}' <<< "$tags") != "$COMMIT" ]]; then
+            echo "Tag $TAG does not point to release commit $COMMIT." >&2
+            exit 1
+          fi
+
+          release=$(gh api "repos/$GH_REPO/releases/$DRAFT_ID")
+          if [[ $(jq -r .tag_name <<< "$release") != "$TAG" ]]; then
+            echo "The GitHub Release tag has changed." >&2
+            exit 1
+          fi
+
+          if [[ $(jq -r .draft <<< "$release") == true ]]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" \
+              -F draft=false --jq .html_url
+          else
+            jq -r .html_url <<< "$release"
+          fi
